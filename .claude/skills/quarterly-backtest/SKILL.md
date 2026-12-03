@@ -143,9 +143,9 @@ SH="$DST_ROOT/runs/pso_lssvm_v1/shards/20"
 prev=""; seen=" "
 while true; do
   done_list=" $(aws s3 ls $AWSX "$SH/" --recursive 2>/dev/null | grep "latest/metrics.json" | sed "s|.*/shards/20/||;s|/latest.*||;s/^0//" | tr "\n" " ") "
-  pods=$(curl -sS --max-time 25 https://rest.runpod.io/v1/pods -H "Authorization: Bearer $RUNPOD_API_KEY" 2>/dev/null \
+  pods=$(curl -sS --max-time 25 https://api.runpod.io/v2/pods -H "Authorization: Bearer $RUNPOD_API_KEY" 2>/dev/null \
     | python3 -c "import json,sys
-try: print(\"\n\".join(x[\"name\"].rsplit(\"-s\",1)[1]+\" \"+x[\"id\"] for x in json.load(sys.stdin) if (x.get(\"name\") or \"\").startswith(\"researchgateeod-pso-lssvm-s\")))
+try: print(\"\n\".join(x[\"name\"].rsplit(\"-s\",1)[1]+\" \"+x[\"id\"] for x in json.load(sys.stdin)[\"pods\"] if (x.get(\"name\") or \"\").startswith(\"researchgateeod-pso-lssvm-s\")))
 except Exception: print(\"ERR\")")
   [ "$pods" = "ERR" ] && { sleep 60; continue; }
   logs=$(aws s3 ls $AWSX "$DST_ROOT/_pod_logs/" 2>/dev/null)

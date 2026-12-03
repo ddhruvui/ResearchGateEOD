@@ -64,8 +64,8 @@ results wipe), so there is nothing to grade and `src.daily` would exit 1 with
 
 ```bash
 cd /Users/dhruvdesai/Development/Stocks/ResearchGateEOD && bash -c 'set +e; . scripts/_common.sh; set +e
-curl -sS --max-time 25 https://rest.runpod.io/v1/pods -H "Authorization: Bearer $RUNPOD_API_KEY" \
- | python3 -c "import json,sys; print([x[\"name\"] for x in json.load(sys.stdin) if \"researchgate\" in (x.get(\"name\") or \"\")] or \"none\")"'
+curl -sS --max-time 25 https://api.runpod.io/v2/pods -H "Authorization: Bearer $RUNPOD_API_KEY" \
+ | python3 -c "import json,sys; print([x[\"name\"] for x in json.load(sys.stdin)[\"pods\"] if \"researchgate\" in (x.get(\"name\") or \"\")] or \"none\")"'
 ```
 
 A pod already running will do the work. Since 2026-09-22 `launch.sh` also checks
@@ -151,8 +151,8 @@ Either way, end with no pods left:
 
 ```bash
 cd /Users/dhruvdesai/Development/Stocks/ResearchGateEOD && bash -c 'set +e; . scripts/_common.sh; set +e
-curl -sS --max-time 25 https://rest.runpod.io/v1/pods -H "Authorization: Bearer $RUNPOD_API_KEY" \
- | python3 -c "import json,sys; print([x[\"name\"] for x in json.load(sys.stdin)] or \"none\")"'
+curl -sS --max-time 25 https://api.runpod.io/v2/pods -H "Authorization: Bearer $RUNPOD_API_KEY" \
+ | python3 -c "import json,sys; print([x[\"name\"] for x in json.load(sys.stdin)[\"pods\"]] or \"none\")"'
 ```
 
 Expect `none`.

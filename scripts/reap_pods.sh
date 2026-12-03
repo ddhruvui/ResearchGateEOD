@@ -82,7 +82,7 @@ say() { echo "[$(date -u +%H:%M:%SZ)] reap: $*"; }
 # network blip is "try again later", never "nothing is running".
 list_pods() {
   local J
-  J="$(curl -sS --max-time 30 https://rest.runpod.io/v1/pods \
+  J="$(curl -sS --max-time 30 https://api.runpod.io/v2/pods \
         -H "Authorization: Bearer $RUNPOD_API_KEY" 2>/dev/null)" || return 1
   printf '%s' "$J" | POD_PREFIX="$PREFIX" python3 -c '
 import json, os, sys
@@ -123,7 +123,7 @@ delete_pod() {   # $1 name  $2 id  $3 why
   if [ -n "$DRY" ]; then say "DRY-RUN would reap $1 ($2) — $3"; return 0; fi
   local CODE
   CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X DELETE \
-    "https://rest.runpod.io/v1/pods/$2" -H "Authorization: Bearer $RUNPOD_API_KEY" 2>/dev/null)" \
+    "https://api.runpod.io/v2/pods/$2" -H "Authorization: Bearer $RUNPOD_API_KEY" 2>/dev/null)" \
     || CODE="000"
   case "$CODE" in
     204|404)

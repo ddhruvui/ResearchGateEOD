@@ -15,7 +15,7 @@
 NAME_BASE="researchgateeod-pso-lssvm"
 KEEP='runs/*/midrun/*'
 
-PODS=$(curl -sS --max-time 30 https://rest.runpod.io/v1/pods \
+PODS=$(curl -sS --max-time 30 https://api.runpod.io/v2/pods \
   -H "Authorization: Bearer ${RUNPOD_API_KEY}" 2>/dev/null) || PODS=""
 set +e
 printf '%s' "$PODS" | NAME_BASE="$NAME_BASE" python3 -c '
@@ -28,7 +28,7 @@ if isinstance(d, dict):
     d = d.get("data") or d.get("pods") or []
 for pod in d:
     if isinstance(pod, dict) and str(pod.get("name", "")).startswith(os.environ["NAME_BASE"]) \
-       and pod.get("desiredStatus") not in ("TERMINATED", "EXITED"):
+       and (pod.get("status") or pod.get("desiredStatus")) not in ("TERMINATED", "EXITED"):
         sys.exit(0)
 sys.exit(1)
 '

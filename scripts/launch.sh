@@ -16,7 +16,14 @@ IMAGE="${RUNPOD_IMAGE:-python:3.11-slim}"
 # EU-RO-1 frequently has no large CPU instances free. Try descending sizes rather
 # than failing outright; a smaller pod runs the same job, just slower.
 VCPU_LADDER="${RUNPOD_VCPU_LADDER:-${RUNPOD_VCPU:-16} 8 4 2}"
-FLAVORS="${RUNPOD_CPU_FLAVORS:-[\"cpu3c\",\"cpu3g\",\"cpu3m\",\"cpu5c\",\"cpu5g\",\"cpu5m\"]}"
+# RunPod REST API. v1 (rest.runpod.io/v1) was retired 2026-11-15 and its hostname stopped
+# resolving; v2 is the same Bearer key on a different host, with a different body.
+RUNPOD_API="https://api.runpod.io/v2"
+# CPU flavors to try, in order. v1 took a list and rented whichever was free; v2's `cpu.id` is
+# ONE flavor and the API does not search for capacity, so launch_one walks this list at each
+# vCPU size. RUNPOD_CPU_FLAVORS may be the old JSON-array form or space/comma separated.
+FLAVORS="${RUNPOD_CPU_FLAVORS:-cpu3c cpu3g cpu3m cpu5c cpu5g cpu5m}"
+FLAVORS="$(printf '%s' "$FLAVORS" | tr -d '[]"' | tr ',' ' ')"
 NAME_BASE="researchgateeod-pso-lssvm"
 SHARDS="${SHARDS:-1}"
 DRY_RUN="${DRY_RUN:-}"
@@ -59,7 +66,7 @@ if [ -n "$DRY_RUN" ]; then
 fi
 
 # Never double-launch a shard that is already up (makes retries idempotent).
-RUNNING_PODS_JSON=$(curl -sS --max-time 30 https://rest.runpod.io/v1/pods \
+RUNNING_PODS_JSON=$(curl -sS --max-time 30 "$RUNPOD_API/pods" \
   -H "Authorization: Bearer ${RUNPOD_API_KEY}" 2>/dev/null) || RUNNING_PODS_JSON=""
 
 # SEED FROM RESEARCHGATE (scripts/seed_from_rg.sh): every fresh launch starts from a copy of
@@ -77,20 +84,20 @@ aws s3 cp $S3FLAGS "$BUNDLE" "$DST_ROOT/code/bundle.tar.gz"
 aws s3 cp $S3FLAGS "$ROOT/scripts/bootstrap.sh" "$DST_ROOT/code/bootstrap.sh"
 rm -f "$BUNDLE"
 
-make_payload() {
+# REST v2 body: exactly one of `cpu`/`gpu`; the volume goes in mounts.network; v1's
+# dockerStartCmd is `cmd` (python:3.11-slim has no ENTRYPOINT, so it is the whole command).
+# v2 rejects unknown fields with 422, so nothing v1-only may ride along here.
+make_payload() {   # $1: the compute member, e.g. "cpu": {...} or "gpu": {...}
 PAYLOAD=$(cat <<JSON
 {
   "name": "${NAME}",
-  "computeType": "CPU",
-  "cloudType": "SECURE",
-  "vcpuCount": ${VCPU},
-  "cpuFlavorIds": ${FLAVORS},
-  "imageName": "${IMAGE}",
-  "networkVolumeId": "${RESULTS_VOLUME_ID}",
-  "containerDiskInGb": ${RUNPOD_CONTAINER_DISK_GB:-20},
-  "volumeMountPath": "/workspace",
+  $1,
+  "cloud": "SECURE",
+  "image": "${IMAGE}",
+  "mounts": {"network": [{"volumeId": "${RESULTS_VOLUME_ID}", "path": "/workspace"}]},
+  "disk": ${RUNPOD_CONTAINER_DISK_GB:-20},
   "dataCenterIds": ["${DC}"],
-  "dockerStartCmd": ["bash", "/workspace/${RESULTS_PREFIX}/code/bootstrap.sh"],
+  "cmd": ["bash", "/workspace/${RESULTS_PREFIX}/code/bootstrap.sh"],
   "env": {
     "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
     "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
@@ -114,6 +121,52 @@ PAYLOAD=$(cat <<JSON
 }
 JSON
 )
+}
+
+# POST one body. v2 status codes: 201 placed; 400 = "this combination could not be placed"
+# (try the next candidate); 422 = body breaks the contract; 401/403/409 = key, permission or
+# account-limit problems no other size, flavor or GPU will fix. Sets CODE, BODY, POD_ID.
+attempt_create() {   # $1: compute member
+  make_payload "$1"
+  POD_ID=""
+  RESP=$(curl -sS -w $'\n%{http_code}' -X POST "$RUNPOD_API/pods" \
+    -H "Authorization: Bearer ${RUNPOD_API_KEY}" -H 'Content-Type: application/json' -d "$PAYLOAD") \
+    || RESP=$'\n000'
+  CODE=$(printf '%s' "$RESP" | tail -n1); BODY=$(printf '%s' "$RESP" | sed '$d')
+  [ "$CODE" = "201" ] || [ "$CODE" = "200" ] || return 1
+  # Parse JSON properly. A greedy sed for "id" grabs the LAST match, which in a
+  # create response is the nested networkVolume id — that produced a
+  # DELETE against the wrong resource and left the real pod orphaned and billing.
+  POD_ID=$(printf '%s' "$BODY" | python3 -c '
+import json, os, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if isinstance(d, list):
+    d = d[0] if d else {}
+if isinstance(d.get("pod"), dict):
+    d = d["pod"]
+pid = d.get("id", "")
+# Never accept a volume id as a pod id.
+if pid and pid not in (os.environ.get("RESULTS_VOLUME_ID",""), os.environ.get("SOURCE_VOLUME_ID","")):
+    print(pid)
+')
+  if [ -z "$POD_ID" ]; then
+    echo "  created, but could not parse a pod id from the response:" >&2
+    printf '%s\n' "$BODY" | head -c 500 >&2; echo >&2
+    echo "  Check the RunPod console and kill it manually if it is running." >&2
+    exit 1
+  fi
+}
+
+create_failed() {
+  echo "pod create failed (HTTP $CODE):" >&2; echo "$BODY" >&2
+  case "$CODE" in
+    000) echo "Never reached $RUNPOD_API (DNS/network) — nothing was tried on RunPod's side." >&2 ;;
+    422) echo "RunPod rejected the request body (contract violation; see 'errors' above)." >&2 ;;
+    *)   echo "Hint: adjust RUNPOD_CPU_FLAVORS in .env (cpu3c cpu3g cpu3m cpu5c cpu5g cpu5m)" >&2 ;;
+  esac
 }
 
 # Cheapest-first GPU type ids, from the GraphQL catalogue. Only consulted when
@@ -149,60 +202,11 @@ launch_gpu() {
     [ -z "$GID" ] && continue
     n=$((n+1)); [ "$n" -gt "${GPU_MAX_TRIES:-8}" ] && break
     echo "  trying GPU \$${PRICE}/hr: ${GID}"
-    PAYLOAD=$(cat <<JSON
-{
-  "name": "${NAME}",
-  "computeType": "GPU",
-  "cloudType": "SECURE",
-  "gpuTypeIds": ["${GID}"],
-  "gpuCount": 1,
-  "imageName": "${IMAGE}",
-  "networkVolumeId": "${RESULTS_VOLUME_ID}",
-  "containerDiskInGb": ${RUNPOD_CONTAINER_DISK_GB:-20},
-  "volumeMountPath": "/workspace",
-  "dataCenterIds": ["${DC}"],
-  "dockerStartCmd": ["bash", "/workspace/${RESULTS_PREFIX}/code/bootstrap.sh"],
-  "env": {
-    "AWS_ACCESS_KEY_ID": "${AWS_ACCESS_KEY_ID}",
-    "AWS_SECRET_ACCESS_KEY": "${AWS_SECRET_ACCESS_KEY}",
-    "SOURCE_VOLUME_ID": "${SOURCE_VOLUME_ID}",
-    "RESULTS_VOLUME_ID": "${RESULTS_VOLUME_ID}",
-    "RESULTS_PREFIX": "${RESULTS_PREFIX}",
-    "RUNPOD_S3_REGION": "${S3_REGION}",
-    "RUNPOD_S3_ENDPOINT": "${S3_ENDPOINT}",
-    "RUNPOD_TERMINATE_KEY": "${RUNPOD_API_KEY}",
-    "KEEP_POD": "${KEEP_POD:-}",
-    "RUN_MODE": "${RUN_MODE}",
-    "RUN_LIMIT": "${RUN_LIMIT:-0}",
-    "SHARD": "${SHARD:-0}",
-    "SHARDS": "${SHARDS:-1}",
-    "WORKERS": "${WORKERS:-0}",
-    "WATCHDOG_SEC": "${WATCHDOG_SEC:-25200}",
-    "MONGO_URI": "${MONGO_URI:-}",
-    "DB_PASSWORD": "${DB_PASSWORD:-}",
-    "MONGO_DB": "${MONGO_DB:-ResearchGateEOD}"
-  }
-}
-JSON
-)
-    RESP=$(curl -sS -w $'\n%{http_code}' -X POST https://rest.runpod.io/v1/pods \
-      -H "Authorization: Bearer ${RUNPOD_API_KEY}" -H 'Content-Type: application/json' -d "$PAYLOAD")
-    CODE=$(printf '%s' "$RESP" | tail -n1); BODY=$(printf '%s' "$RESP" | sed '$d')
-    if [ "$CODE" = "200" ] || [ "$CODE" = "201" ]; then
-      POD_ID=$(printf '%s' "$BODY" | RESULTS_VOLUME_ID="$RESULTS_VOLUME_ID" SOURCE_VOLUME_ID="$SOURCE_VOLUME_ID" python3 -c '
-import json, os, sys
-try: d = json.load(sys.stdin)
-except Exception: sys.exit(0)
-if isinstance(d, list): d = d[0] if d else {}
-pid = d.get("id", "")
-if pid and pid not in (os.environ.get("RESULTS_VOLUME_ID",""), os.environ.get("SOURCE_VOLUME_ID","")):
-    print(pid)
-')
-      if [ -n "$POD_ID" ]; then
-        echo "  placed on GPU ${GID} at \$${PRICE}/hr (GPU unused; bought for host CPU)"
-        return 0
-      fi
+    if attempt_create "\"gpu\": {\"id\": \"${GID}\", \"count\": 1}"; then
+      echo "  placed on GPU ${GID} at \$${PRICE}/hr (GPU unused; bought for host CPU)"
+      return 0
     fi
+    [ "$CODE" = "400" ] || { create_failed; exit 1; }
   done < <(gpu_candidates)
   return 1
 }
@@ -210,45 +214,16 @@ if pid and pid not in (os.environ.get("RESULTS_VOLUME_ID",""), os.environ.get("S
 launch_one() {
 POD_ID=""
 for VCPU in $VCPU_LADDER; do
-  make_payload
   echo "creating pod $NAME in $DC (${VCPU} vCPU) ..."
-  RESP=$(curl -sS -w $'\n%{http_code}' -X POST https://rest.runpod.io/v1/pods \
-    -H "Authorization: Bearer ${RUNPOD_API_KEY}" -H 'Content-Type: application/json' -d "$PAYLOAD")
-  CODE=$(printf '%s' "$RESP" | tail -n1); BODY=$(printf '%s' "$RESP" | sed '$d')
-  if [ "$CODE" = "200" ] || [ "$CODE" = "201" ]; then
-    # Parse JSON properly. A greedy sed for "id" grabs the LAST match, which in a
-    # create response is the nested networkVolume id — that produced a
-    # DELETE against the wrong resource and left the real pod orphaned and billing.
-    POD_ID=$(printf '%s' "$BODY" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-if isinstance(d, list):
-    d = d[0] if d else {}
-pid = d.get("id", "")
-# Never accept a volume id as a pod id.
-import os
-if pid and pid not in (os.environ.get("RESULTS_VOLUME_ID",""), os.environ.get("SOURCE_VOLUME_ID","")):
-    print(pid)
-')
-    if [ -z "$POD_ID" ]; then
-      echo "  created, but could not parse a pod id from the response:" >&2
-      printf '%s\n' "$BODY" | head -c 500 >&2; echo >&2
-      echo "  Check the RunPod console and kill it manually if it is running." >&2
-      exit 1
+  for F in $FLAVORS; do
+    if attempt_create "\"cpu\": {\"id\": \"${F}\", \"vcpuCount\": ${VCPU}}"; then
+      echo "  placed at ${VCPU} vCPU on ${F}"
+      break 2
     fi
-    echo "  placed at ${VCPU} vCPU"
-    break
-  fi
-  if printf '%s' "$BODY" | grep -q "no longer any instances available"; then
-    echo "  no capacity at ${VCPU} vCPU — trying smaller" >&2
-    continue
-  fi
-  echo "pod create failed (HTTP $CODE):" >&2; echo "$BODY" >&2
-  echo "Hint: adjust RUNPOD_CPU_FLAVORS in .env (cpu3c cpu3g cpu3m cpu5c cpu5g cpu5m)" >&2
-  exit 1
+    # Only "not placeable" moves on; a bad body, key or DNS failure must fail loudly here.
+    [ "$CODE" = "400" ] || { create_failed; exit 1; }
+  done
+  echo "  no capacity at ${VCPU} vCPU — trying smaller" >&2
 done
 if [ -z "$POD_ID" ]; then
   if [ "${GPU_FALLBACK:-1}" = "1" ]; then
@@ -271,7 +246,7 @@ while [ $i -lt "${STARTUP_CHECKS:-12}" ]; do
   fi
 done
 echo "  !! $NAME produced no bootstrap log — killing $POD_ID so it stops billing" >&2
-curl -sS -X DELETE "https://rest.runpod.io/v1/pods/$POD_ID" -H "Authorization: Bearer ${RUNPOD_API_KEY}" -o /dev/null
+curl -sS -X DELETE "$RUNPOD_API/pods/$POD_ID" -H "Authorization: Bearer ${RUNPOD_API_KEY}" -o /dev/null
 return 42
 }
 
@@ -291,7 +266,7 @@ if isinstance(d, dict):
     d = d.get("data") or d.get("pods") or []
 for pod in d:
     if isinstance(pod, dict) and pod.get("name") == want \
-       and pod.get("desiredStatus") not in ("TERMINATED", "EXITED"):
+       and (pod.get("status") or pod.get("desiredStatus")) not in ("TERMINATED", "EXITED"):
         sys.exit(0)
 sys.exit(1)
 '

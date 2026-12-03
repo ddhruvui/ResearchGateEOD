@@ -12,7 +12,7 @@ INTERVAL="${INTERVAL:-180}"
 
 for i in $(seq 1 "$TRIES"); do
   still=""
-  running=$(curl -sS --max-time 30 https://rest.runpod.io/v1/pods \
+  running=$(curl -sS --max-time 30 https://api.runpod.io/v2/pods \
     -H "Authorization: Bearer $(grep '^RUNPOD_API_KEY=' "$ROOT/.env" | cut -d= -f2-)" 2>/dev/null)
   # A shard that has already WRITTEN results needs no relaunch. Checking only
   # "is it running" re-spawned finished shards, which recompute identical work
